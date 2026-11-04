@@ -30,7 +30,7 @@ and light mode.</sub>
 With [uv](https://docs.astral.sh/uv/) (recommended):
 
 ```bash
-git clone <this repo> && cd billhound
+git clone https://github.com/PMN123/billhound.git && cd billhound
 uv sync
 uv run billhound
 ```

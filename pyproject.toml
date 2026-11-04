@@ -13,6 +13,9 @@ dependencies = [
     "pydantic>=2.7",
 ]
 
+[project.urls]
+Repository = "https://github.com/PMN123/billhound"
+
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
 
