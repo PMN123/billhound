@@ -124,8 +124,9 @@ buyers spend.
 ## Submission checklist (from the official rules)
 
 - [ ] Register on the hackathon site (Join Hackathon) with your Devpost account
-- [ ] Public GitHub repo with the **MIT license visible** in the About section
-      (push this folder; add the license to the repo About sidebar)
+- [x] Public GitHub repo with the **MIT license visible** in the About section —
+      [github.com/PMN123/billhound](https://github.com/PMN123/billhound)
+      (MIT auto-detected; description + topics set)
 - [ ] Text description (sections above)
 - [ ] **Functional demo access**: README quickstart satisfies the
       "setup instructions" option — judges run it locally with zero keys;
