@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Billhound</title>
+  <meta name="description" content="The polite AI collections agent for freelancers, built on PayPal." />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🐕</text></svg>" />
+  <!-- AG Grid Community 36.1.0 (vendored, single UMD bundle, Theming API — no CSS files) -->
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="pup">🐕</span>
+        <span>Billhound<small>you did the work — get paid</small></span>
+      </div>
+      <button class="nav-item" data-view="dashboard"><span class="n-ico">▦</span> Dashboard</button>
+      <button class="nav-item" data-view="new"><span class="n-ico">✚</span> New invoice</button>
+      <button class="nav-item" data-view="chase"><span class="n-ico">🦴</span> Chase <span class="nav-badge" id="chase-count" hidden></span></button>
+      <button class="nav-item" data-view="clients"><span class="n-ico">☺</span> Clients</button>
+      <button class="nav-item" data-view="brief"><span class="n-ico">☰</span> Brief</button>
+      <button class="nav-item" data-view="settings"><span class="n-ico">⚙</span> Settings</button>
+      <div class="sidebar-foot">
+        Built on PayPal Invoicing<br />
+        <span id="foot-mode"></span>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div class="topbar">
+        <h1 id="view-title">Dashboard</h1>
+        <div class="spacer"></div>
+        <span class="mode-badge" id="mode-badge"><span class="dot"></span><span id="mode-text">…</span></span>
+      </div>
+
+      <div class="demo-ribbon" id="demo-ribbon" hidden>
+        <strong>Demo mode</strong>
+        <span>· simulated PayPal · today is <span class="today" id="demo-today"></span></span>
+        <span class="spacer" style="flex:1"></span>
+        <button class="btn sm" id="demo-plus1">+1 day</button>
+        <button class="btn sm" id="demo-plus7">+7 days</button>
+        <button class="btn sm ghost" id="demo-reset">Reset demo</button>
+      </div>
+
+      <!-- ================================================== dashboard === -->
+      <section class="view" id="view-dashboard">
+        <div class="command">
+          <input type="text" id="command-input"
+                 placeholder='Tell Billhound… e.g. "Invoice Acme Studios $800 for the webflow migration, net 14" or "chase overdue"' />
+          <button class="btn primary" id="command-go">Go</button>
+        </div>
+        <div class="kpis" id="kpis"></div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>Outstanding by age</h3>
+            <p class="sub">Open invoice value by days overdue</p>
+            <div class="aging-wrap" id="aging-chart"></div>
+            <p class="axis-note" id="aging-note"></p>
+          </div>
+          <div class="card">
+            <h3>Recent activity</h3>
+            <p class="sub">What Billhound has been doing</p>
+            <div id="activity"></div>
+          </div>
+        </div>
+        <div class="grid-shell">
+          <div class="grid-tools">
+            <div class="seg" id="status-chips">
+              <button data-chip="all" class="on">All</button>
+              <button data-chip="open">Open</button>
+              <button data-chip="overdue">Overdue</button>
+              <button data-chip="settled">Settled</button>
+            </div>
+            <input type="text" id="grid-filter" placeholder="Filter invoices…" />
+            <span class="count" id="grid-count"></span>
+          </div>
+          <div id="invoice-grid" style="height: 460px;"></div>
+        </div>
+      </section>
+
+      <!-- ================================================ new invoice === -->
+      <section class="view" id="view-new">
+        <div class="card extract-zone">
+          <h3>Describe the work, or paste the client's email</h3>
+          <p class="sub">Billhound drafts the PayPal invoice; you review every field before it goes out.</p>
+          <textarea id="extract-text" placeholder="Paste a client email thread here, or just type:  Logo design for Acme Studios, 3 revisions included — $800, due in two weeks. Bill to billing@acmestudios.test"></textarea>
+          <div class="hint-row" id="extract-hints"></div>
+          <div class="chase-actions">
+            <button class="btn primary" id="extract-go">Draft invoice</button>
+            <span class="conf-note" id="extract-status"></span>
+          </div>
+        </div>
+        <div id="draft-review"></div>
+      </section>
+
+      <!-- ====================================================== chase === -->
+      <section class="view" id="view-chase">
+        <div class="chase-head">
+          <div class="seg" id="tone-seg" title="Reminder tone">
+            <button data-tone="friendly">Friendly</button>
+            <button data-tone="neutral">Neutral</button>
+            <button data-tone="firm">Firm</button>
+          </div>
+          <label class="toggle" title="When on, Billhound sends gentle and firm reminders without waiting. Final notices ALWAYS need your approval — that rule is locked.">
+            <input type="checkbox" id="autopilot-toggle" />
+            <span class="track"></span>
+            <span>Autopilot <small style="color:var(--muted);font-weight:500">(final notices always need you)</small></span>
+          </label>
+          <button class="btn sm" id="autopilot-run" hidden>Send all now</button>
+          <div style="flex:1"></div>
+          <span class="conf-note" id="chase-status"></span>
+        </div>
+        <div class="chase-list" id="chase-list"></div>
+      </section>
+
+      <!-- ==================================================== clients === -->
+      <section class="view" id="view-clients">
+        <div class="client-grid" id="client-grid"></div>
+      </section>
+
+      <!-- ====================================================== brief === -->
+      <section class="view" id="view-brief">
+        <div class="card brief-card">
+          <div class="brief-head">
+            <h2 id="brief-headline">…</h2>
+            <span class="src-tag" id="brief-src"></span>
+            <button class="btn sm" id="brief-refresh">Regenerate</button>
+          </div>
+          <div class="brief-md" id="brief-body"></div>
+          <div class="brief-actions" id="brief-actions"></div>
+        </div>
+      </section>
+
+      <!-- =================================================== settings === -->
+      <section class="view" id="view-settings">
+        <div class="settings-grid">
+          <div class="card">
+            <h3>Connection</h3>
+            <p class="sub">Where invoices actually live</p>
+            <div id="conn-info"></div>
+            <div class="chase-actions">
+              <button class="btn sm" id="test-conn">Test connection</button>
+              <button class="btn sm" id="test-ai">Test extraction</button>
+              <span class="conf-note" id="test-result"></span>
+            </div>
+          </div>
+          <div class="card">
+            <h3>Agent behavior</h3>
+            <p class="sub">How Billhound chases</p>
+            <div class="kv"><span>Reminder tone</span><b id="set-tone"></b></div>
+            <div class="kv"><span>Autopilot</span><b id="set-autopilot"></b></div>
+            <p class="sub" style="margin-top:12px">Change these on the Chase page. Autopilot only ever sends reminders Billhound drafted under the escalation policy — never new terms, never threats.</p>
+          </div>
+          <div class="card">
+            <h3>Switch to the real PayPal sandbox</h3>
+            <p class="sub">Three steps, ~5 minutes</p>
+            <ol style="font-size:13px; padding-left:18px; margin:0; line-height:1.7">
+              <li>Create a free developer account at <b>developer.paypal.com</b></li>
+              <li>Apps &amp; Credentials → create a sandbox app → copy the client ID &amp; secret</li>
+              <li>Put them in <b>.env</b> as <code>PAYPAL_CLIENT_ID</code> / <code>PAYPAL_CLIENT_SECRET</code> and restart</li>
+            </ol>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="toasts" id="toasts"></div>
+  <div class="viz-tip" id="viz-tip"></div>
+
+  <script src="/assets/vendor/ag-grid-community.min.js"></script>
+  <script src="/assets/app.js" defer></script>
+</body>
+</html>
