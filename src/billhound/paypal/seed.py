@@ -2,7 +2,20 @@
 dashboard, risk grades and chase queue are alive on first launch.
 
 All dates are relative to the demo clock's *today*, so the story holds no
-matter when the app is first run.
+matter when the app is first run. The canonical demo path depends on them
+(tests/test_demo_story.py pins it):
+
+- Day 0: three overdue invoices, one per stage: Acme gentle (10 days),
+  Nimbus firm (25) and final (48). Juniper's first invoice is not due yet.
+- Approve Acme's nudge, then +7 days: the queue shows all three stages at
+  once, one client each: Juniper gentle (its first invoice, 4 days late),
+  Acme firm (17), Nimbus final (32 and 55). Autopilot sends the gentle and
+  firm nudges and holds both final notices for a human.
+- On that path Nimbus Labs stays the D (40) to watch: final notices are never
+  auto-sent, so its reminder count and exposure do not move.
+
+Names are generic and every address is on the reserved .test TLD: no real
+company, brand or mailbox appears in the demo book.
 """
 
 from __future__ import annotations
@@ -85,7 +98,7 @@ def seed_demo_data(gateway: MockPayPal, clock: Clock) -> int:
         issued=-70, due=-40, status=STATUS_PAID, paid_on=-32)
     add("1005", acme, [_item("Email template pack", "450.00", "1")],
         issued=-50, due=-20, status=STATUS_PAID, paid_on=-8)
-    add("1006", acme, [_item("Webflow migration", "800.00")],
+    add("1006", acme, [_item("Website migration", "800.00")],
         issued=-40, due=-10,
         note="Thanks again — let me know if the team needs anything else!")
 
@@ -97,9 +110,11 @@ def seed_demo_data(gateway: MockPayPal, clock: Clock) -> int:
     add("1009", nimbus, [_item("Bug-fix retainer — September", "400.00")],
         issued=-78, due=-48)
 
-    # Juniper Design — brand new client, first invoice just went out.
+    # Juniper Design — brand new client, no payment history yet. Its first
+    # invoice (net 14) falls due in three days, so a week of time travel makes
+    # it the queue's gentle nudge, next to Acme's firm one and Nimbus's finals.
     add("1010", juniper, [_item("Illustration set (6 spots)", "720.00")],
-        issued=-2, due=12)
+        issued=-11, due=3)
 
     for inv in rows:
         gateway._put(inv)

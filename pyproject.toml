@@ -1,7 +1,7 @@
 [project]
 name = "billhound"
 version = "0.1.0"
-description = "Billhound — the polite AI collections agent for freelancers, built on PayPal. You did the work; Billhound gets you paid."
+description = "Review freelance invoices and payment reminders with a PayPal simulator."
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Praniil Nagaraj" }]
@@ -11,6 +11,8 @@ dependencies = [
     "uvicorn>=0.30",
     "httpx>=0.27",
     "pydantic>=2.7",
+    "anthropic>=2.5.0",
+    "mcp>=2.3.0,<3",
 ]
 
 [project.urls]
@@ -20,7 +22,9 @@ Repository = "https://github.com/PMN123/billhound"
 dev = ["pytest>=8.0"]
 
 [project.scripts]
-billhound = "billhound.__main__:main"
+billhound = "billhound.__main__:cli"
+billhound-smoke = "billhound.tools.smoke:main"
+billhound-evals = "billhound.evals.runner:main"
 
 [build-system]
 requires = ["hatchling"]

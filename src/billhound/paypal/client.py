@@ -10,9 +10,15 @@ at ``https://api-m.sandbox.paypal.com``:
   by :meth:`SandboxPayPal._to_invoice`, which never raises on missing or
   malformed fields — sparse list payloads and full GET payloads both degrade
   to safe defaults ("", ``None``, ``"0.00"``) because the whole UI feeds off it.
+- A 2xx reply that holds no invoice (an HTML page, an empty 200) raises
+  ``GATEWAY_ERROR`` instead of becoming a phantom invoice or an empty book.
 - Any non-2xx response raises :class:`~billhound.paypal.base.PayPalError`
   carrying PayPal's ``name``/``message``/``debug_id`` (both the standard REST
   error shape and the OAuth ``error``/``error_description`` shape are parsed).
+
+Webhooks: :meth:`SandboxPayPal.verify_webhook` asks PayPal's postback API
+whether a delivery is genuine, and :meth:`SandboxPayPal.create_webhook` /
+:meth:`SandboxPayPal.list_webhooks` back ``billhound webhooks register|list``.
 
 Construction performs no network I/O; a custom ``transport`` (e.g.
 ``httpx.MockTransport``) can be injected for tests.
@@ -20,9 +26,11 @@ Construction performs no network I/O; a custom ``transport`` (e.g.
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 import uuid
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
@@ -35,16 +43,23 @@ from ..core.models import (
     InvoiceDraftInput,
     InvoiceItem,
     SETTLED_STATUSES,
+    STATUS_CANCELLED,
     STATUS_MARKED_AS_PAID,
     STATUS_PAID,
+    STATUS_REFUNDED,
+    STATUS_SENT,
     fmt_money,
     money,
+    money_text,
 )
-from .base import PayPalError, PayPalGateway
+from .base import PayPalError, PayPalGateway, WebhookVerification
+from .webhooks import signature_fields
 
 _TOKEN_PATH = "/v1/oauth2/token"
 _INVOICES_PATH = "/v2/invoicing/invoices"
 _GENERATE_NUMBER_PATH = "/v2/invoicing/generate-next-invoice-number"
+_WEBHOOKS_PATH = "/v1/notifications/webhooks"
+_VERIFY_WEBHOOK_PATH = "/v1/notifications/verify-webhook-signature"
 
 #: Seconds subtracted from ``expires_in`` so we refresh before PayPal expires us.
 _TOKEN_EXPIRY_MARGIN = 60.0
@@ -68,8 +83,12 @@ _DEFAULT_TERM_TYPE = "NET_30"
 _MAX_LIST_PAGES = 10
 _LIST_PAGE_SIZE = 100
 
-#: Top-level keys a full-replacement invoice PUT may carry (the definable
-#: invoice, i.e. the same shape as create — never computed/read-only fields).
+#: Top-level keys a full-replacement invoice PUT must carry: the definable
+#: invoice, never computed/read-only fields (id, status, due_amount, payments).
+#: PayPal drops whatever the PUT leaves out, so this includes ``amount`` (its
+#: breakdown holds the invoice-level shipping, custom amount and discount) and
+#: ``settings``; both are echoed as GET returns them, as PayPal's own update
+#: example does.
 _DEFINABLE_INVOICE_KEYS = (
     "detail",
     "invoicer",
@@ -77,6 +96,8 @@ _DEFINABLE_INVOICE_KEYS = (
     "additional_recipients",
     "items",
     "configuration",
+    "amount",
+    "settings",
 )
 
 #: Read-only members of ``detail`` that a PUT must not echo back.
@@ -84,6 +105,27 @@ _READONLY_DETAIL_KEYS = ("metadata", "viewed_by_recipient", "group_draft", "arch
 
 #: PayPal caps ``detail.note`` at 4000 characters.
 _NOTE_MAX_CHARS = 4000
+
+#: Sits between Chase's message (above) and the merchant's own note (below).
+_NOTE_SEPARATOR = "\n\n———\n"
+
+#: Currencies PayPal accepts only as whole amounts (its currency-codes
+#: reference: no decimals, and a decimal amount is an error).
+_ZERO_DECIMAL_CURRENCIES = frozenset({"HUF", "JPY", "TWD"})
+
+#: PayPal statuses Billhound's model has no constant for, mapped to the nearest
+#: one so the store, the chase policy and the UI treat them correctly.
+_STATUS_ALIASES = {
+    "SHARED": STATUS_SENT,  # shared by link instead of sent: open and payable
+    "PAID_EXTERNAL": STATUS_MARKED_AS_PAID,  # paid outside PayPal, set by hand
+    "AUTO_CANCELLED": STATUS_CANCELLED,
+    "MARKED_AS_REFUNDED": STATUS_REFUNDED,
+    "REFUNDED_EXTERNAL": STATUS_REFUNDED,
+}
+
+#: Statuses with nothing left to pay when a payload has no due or paid amount.
+#: PARTIALLY_REFUNDED keeps its own name (the UI shows it as refunded).
+_NOTHING_DUE_STATUSES = SETTLED_STATUSES | {"PARTIALLY_REFUNDED"}
 
 
 # ---------------------------------------------------------------- utilities --
@@ -134,6 +176,26 @@ def _parse_datetime(value: Any) -> Optional[datetime]:
     return dt
 
 
+def _parse_paid_at(value: Any) -> Optional[datetime]:
+    """Parse a payment time so that ``.date()`` is the local day it was paid on.
+
+    The store compares that day with local due and issue dates and the Clock's
+    local "today". A date-only ``payment_date`` (PayPal's format) already names
+    the day and keeps it, as midnight UTC like :func:`_parse_datetime`. A full
+    timestamp, such as the ``last_update_time`` fallback, is a real instant and
+    moves to the local zone: a payment at 21:00 EDT on the due date (01:00Z the
+    next day) was on time.
+    """
+    paid_at = _parse_datetime(value)
+    if paid_at is None:
+        return None
+    try:
+        date.fromisoformat(str(value).strip())
+    except ValueError:
+        return paid_at.astimezone()
+    return paid_at
+
+
 def _safe_quantity(value: Any) -> str:
     """Coerce a PayPal quantity to a positive numeric string ("1" on junk)."""
     text = str(value).strip() if value is not None else ""
@@ -145,6 +207,50 @@ def _safe_quantity(value: Any) -> str:
         return "1"
 
 
+def _paypal_amount(value: str, currency: str) -> str:
+    """Format a money amount the way PayPal accepts it for ``currency``.
+
+    Billhound keeps two decimals everywhere; HUF, JPY and TWD go out as whole
+    numbers. A fractional amount in one of those raises a 422 ``PayPalError``
+    instead of being rounded. Junk raises ``ValueError``, like :func:`money`.
+    """
+    amount = money(value)
+    code = currency.upper()
+    if code not in _ZERO_DECIMAL_CURRENCIES:
+        return fmt_money(amount)
+    if amount != amount.to_integral_value():
+        raise PayPalError(
+            f"{code} amounts must be whole numbers (no decimals); got {money_text(amount, code)}",
+            name="INVALID_AMOUNT",
+            status_code=422,
+        )
+    return f"{amount:.0f}"
+
+
+def _merge_note(current: str, message: str) -> str:
+    """Return the ``detail.note`` that carries ``message`` exactly once.
+
+    Chase's message goes on top and the merchant's own note stays below
+    :data:`_NOTE_SEPARATOR`. Text above an existing separator is an earlier
+    Billhound reminder and is replaced, so neither a retried remind (PayPal's
+    daily cap makes those routine) nor a later one stacks copies. The
+    merchant's note is never cut to make room: the message is shortened
+    instead, and left out when nothing fits.
+    """
+    message = message[:_NOTE_MAX_CHARS]
+    if current == message:
+        return current
+    merchant = current.split(_NOTE_SEPARATOR, 1)[-1]
+    if not merchant:
+        return message
+    room = _NOTE_MAX_CHARS - len(_NOTE_SEPARATOR) - len(merchant)
+    if room <= 0:
+        return current
+    if len(message) > room:
+        message = message[: room - 1] + "…"
+    return f"{message}{_NOTE_SEPARATOR}{merchant}"
+
+
 class SandboxPayPal(PayPalGateway):
     """PayPal Invoicing v2 gateway bound to one sandbox REST app.
 
@@ -154,6 +260,8 @@ class SandboxPayPal(PayPalGateway):
         api_base: API origin, e.g. ``https://api-m.sandbox.paypal.com``.
         transport: Optional ``httpx`` transport override (tests inject
             ``httpx.MockTransport`` here); ``None`` uses the default transport.
+        webhook_id: The id PayPal gave this app's webhook (PAYPAL_WEBHOOK_ID);
+            without it no delivery can be verified.
 
     No network request is made until the first gateway method is called.
     """
@@ -166,9 +274,12 @@ class SandboxPayPal(PayPalGateway):
         client_secret: str,
         api_base: str,
         transport: Optional[httpx.BaseTransport] = None,
+        *,
+        webhook_id: str = "",
     ) -> None:
         self._client_id = client_id
         self._client_secret = client_secret
+        self._webhook_id = webhook_id
         self._http = httpx.Client(
             base_url=api_base.rstrip("/"),
             timeout=httpx.Timeout(30, connect=10),
@@ -181,6 +292,10 @@ class SandboxPayPal(PayPalGateway):
     def close(self) -> None:
         """Release the underlying HTTP connection pool."""
         self._http.close()
+
+    @property
+    def webhook_verification(self) -> str:
+        return "paypal" if self._webhook_id else "unconfigured"
 
     # ---------------------------------------------------------------- OAuth --
     def _bearer_token(self, *, force_refresh: bool = False) -> str:
@@ -243,12 +358,15 @@ class SandboxPayPal(PayPalGateway):
         *,
         params: Optional[dict] = None,
         json_body: Optional[dict] = None,
+        content: Optional[bytes] = None,
         headers: Optional[dict[str, str]] = None,
     ) -> httpx.Response:
         """Issue one authenticated API call.
 
-        On a 401 the cached token is discarded, refreshed once, and the call is
-        replayed exactly once; any remaining non-2xx raises ``PayPalError``.
+        ``content`` sends a pre-serialized body as is (with ``headers``
+        naming its type) in place of ``json_body``. On a 401 the cached token
+        is discarded, refreshed once, and the call is replayed exactly once;
+        any remaining non-2xx raises ``PayPalError``.
         """
         token = self._bearer_token()
         request_headers = {"Authorization": f"Bearer {token}"}
@@ -256,14 +374,16 @@ class SandboxPayPal(PayPalGateway):
             request_headers.update(headers)
         try:
             response = self._http.request(
-                method, path, params=params, json=json_body, headers=request_headers
+                method, path, params=params, json=json_body, content=content,
+                headers=request_headers,
             )
             if response.status_code == 401:
                 request_headers["Authorization"] = (
                     f"Bearer {self._bearer_token(force_refresh=True)}"
                 )
                 response = self._http.request(
-                    method, path, params=params, json=json_body, headers=request_headers
+                    method, path, params=params, json=json_body, content=content,
+                    headers=request_headers,
                 )
         except httpx.HTTPError as exc:
             raise PayPalError(
@@ -283,6 +403,27 @@ class SandboxPayPal(PayPalGateway):
         except ValueError:
             return {}
         return _as_dict(body)
+
+    @staticmethod
+    def _unusable_reply(response: httpx.Response, expected: str) -> PayPalError:
+        """``GATEWAY_ERROR`` for a 2xx reply that does not hold ``expected``.
+
+        An HTML page or an empty 200 (from PayPal or a proxy in between) must
+        surface as an error, never as a phantom invoice or an emptied book.
+        """
+        snippet = response.text[:200].strip() or "empty body"
+        return PayPalError(
+            f"PayPal returned HTTP {response.status_code} without {expected}: {snippet}",
+            name="GATEWAY_ERROR",
+            status_code=502,
+        )
+
+    def _invoice_body(self, response: httpx.Response) -> dict:
+        """The invoice object in a 2xx reply; raises when it holds none."""
+        body = self._json_body(response)
+        if not body.get("id"):
+            raise self._unusable_reply(response, "an invoice")
+        return body
 
     @staticmethod
     def _error_from(response: httpx.Response) -> PayPalError:
@@ -335,13 +476,16 @@ class SandboxPayPal(PayPalGateway):
 
         Never raises on absent or malformed fields: every field degrades to a
         safe default so one odd invoice cannot take the dashboard down.
+        PayPal statuses outside the model map to the nearest ``STATUS_*``
+        constant (:data:`_STATUS_ALIASES`).
         """
         data = _as_dict(data)
         detail = _as_dict(data.get("detail"))
         metadata = _as_dict(detail.get("metadata"))
         amount = _as_dict(data.get("amount"))
         payments = _as_dict(data.get("payments"))
-        status = str(data.get("status") or "")
+        raw_status = str(data.get("status") or "")
+        status = _STATUS_ALIASES.get(raw_status, raw_status)
 
         total = _money_or(amount.get("value"))
         due_raw = _as_dict(data.get("due_amount"))
@@ -354,7 +498,7 @@ class SandboxPayPal(PayPalGateway):
                 due_amount = fmt_money(max(remaining, Decimal("0")))
             except ValueError:
                 due_amount = total
-        elif status in SETTLED_STATUSES:
+        elif status in _NOTHING_DUE_STATUSES:
             due_amount = "0.00"
         else:
             due_amount = total
@@ -397,16 +541,19 @@ class SandboxPayPal(PayPalGateway):
 
         view_url = metadata.get("recipient_view_url")
         pay_link = view_url if isinstance(view_url, str) and view_url else None
+        # The invoicer's own view on paypal.com: the UI's "Open in PayPal".
+        merchant_url = metadata.get("invoicer_view_url")
+        merchant_link = merchant_url if isinstance(merchant_url, str) and merchant_url else None
 
         paid_at: Optional[datetime] = None
         if status in {STATUS_PAID, STATUS_MARKED_AS_PAID}:
             transactions = payments.get("transactions")
             if isinstance(transactions, list) and transactions:
-                paid_at = _parse_datetime(
+                paid_at = _parse_paid_at(
                     _as_dict(transactions[-1]).get("payment_date")
                 )
             if paid_at is None:
-                paid_at = _parse_datetime(metadata.get("last_update_time"))
+                paid_at = _parse_paid_at(metadata.get("last_update_time"))
 
         return Invoice(
             id=str(data.get("id") or ""),
@@ -424,6 +571,7 @@ class SandboxPayPal(PayPalGateway):
             items=items,
             note=str(detail.get("note") or ""),
             pay_link=pay_link,
+            merchant_link=merchant_link,
             created_at=_parse_datetime(metadata.get("create_time")),
             paid_at=paid_at,
         )
@@ -436,9 +584,23 @@ class SandboxPayPal(PayPalGateway):
         generate-next-invoice-number endpoint. ``draft.due_date`` maps to a
         ``DUE_ON_DATE_SPECIFIED`` term; ``draft.term_days`` maps to the matching
         ``NET_<n>`` enum value when one exists, otherwise to a computed due date
-        (PayPal has no NET_14 and similar). ``invoicer`` is deliberately omitted
-        so PayPal fills it from the API caller's own account.
+        (PayPal has no NET_14 and similar). ``invoicer`` is omitted with
+        ``configuration.auto_populate_invoicer`` set, PayPal's documented way
+        to fill it from the API caller's own account (sending both is a 422).
+        Amounts go out in the currency's own precision (see
+        :func:`_paypal_amount`), checked before any call is made.
         """
+        items = [
+            {
+                "name": item.name,
+                "quantity": str(item.quantity),
+                "unit_amount": {
+                    "currency_code": draft.currency,
+                    "value": _paypal_amount(item.unit_amount, draft.currency),
+                },
+            }
+            for item in draft.items
+        ]
         number = draft.number
         if not number:
             response = self._request("POST", _GENERATE_NUMBER_PATH, json_body={})
@@ -475,18 +637,9 @@ class SandboxPayPal(PayPalGateway):
             billing_info["business_name"] = draft.client_name
         payload = {
             "detail": detail,
+            "configuration": {"auto_populate_invoicer": True},
             "primary_recipients": [{"billing_info": billing_info}],
-            "items": [
-                {
-                    "name": item.name,
-                    "quantity": str(item.quantity),
-                    "unit_amount": {
-                        "currency_code": draft.currency,
-                        "value": fmt_money(item.unit_amount),
-                    },
-                }
-                for item in draft.items
-            ],
+            "items": items,
         }
 
         response = self._request(
@@ -537,27 +690,34 @@ class SandboxPayPal(PayPalGateway):
         """Write Chase's message into the invoice's own ``detail.note``.
 
         Full-replacement PUT of the invoice's *definable* fields only (PayPal's
-        update is not a patch — omitted definable fields would be wiped, and
-        echoed read-only fields are rejected). The original note is kept below
-        a separator when it fits in PayPal's 4000-char limit, and the update
-        email is suppressed (``send_to_recipient=false``) because the remind
-        call right after is the notification.
+        update is not a patch — omitted definable fields would be wiped, so
+        every :data:`_DEFINABLE_INVOICE_KEYS` section of a fresh GET is echoed;
+        read-only fields are left out). :func:`_merge_note` keeps the
+        merchant's own note below the message, and when the invoice already
+        carries this message (e.g. a retry after a failed remind) no PUT is
+        sent at all. The update email is suppressed (``send_to_recipient=false``)
+        because the remind call right after is the notification.
         """
-        full = self._json_body(self._request("GET", self._invoice_path(invoice_id)))
+        full = self._invoice_body(self._request("GET", self._invoice_path(invoice_id)))
         detail = dict(_as_dict(full.get("detail")))
         for key in _READONLY_DETAIL_KEYS:
             detail.pop(key, None)
-        original = str(detail.get("note") or "")
-        merged = note
-        if original and original not in note:
-            candidate = f"{note}\n\n———\n{original}"
-            if len(candidate) <= _NOTE_MAX_CHARS:
-                merged = candidate
-        detail["note"] = merged[:_NOTE_MAX_CHARS]
+        current = str(detail.get("note") or "")
+        merged = _merge_note(current, note)
+        if merged == current:
+            return
+        detail["note"] = merged
         payload: dict[str, Any] = {"detail": detail}
         for key in _DEFINABLE_INVOICE_KEYS:
             if key != "detail" and key in full:
                 payload[key] = full[key]
+        configuration = _as_dict(payload.get("configuration"))
+        if "invoicer" in payload and configuration.get("auto_populate_invoicer"):
+            # The GET holds the invoicer PayPal filled in; sending the flag with
+            # it is a 422 (INVOICER_NOT_ALLOWED_WHEN_AUTO_POPULATE_ENABLED).
+            payload["configuration"] = {
+                k: v for k, v in configuration.items() if k != "auto_populate_invoicer"
+            }
         self._request(
             "PUT",
             self._invoice_path(invoice_id),
@@ -574,9 +734,10 @@ class SandboxPayPal(PayPalGateway):
         itself (``detail.note``, see :meth:`_write_note_into_invoice`), where
         the client sees it when the reminder email links them to the invoice;
         the remind call then triggers PayPal's notification. The note update is
-        best-effort: if it fails, the nudge still goes out. Note PayPal's hard
-        limit of two reminders per day per API caller — exceeding it surfaces
-        as a 422 ``PayPalError``.
+        best-effort: if it fails, the nudge still goes out. PayPal documents
+        that an "API caller can send only 2 reminders in a day"; a refused
+        remind raises ``PayPalError`` (PayPal lists 422 and 429) after the note
+        is written, so the caller's retry finds it there and sends no PUT.
         """
         if note:
             try:
@@ -610,7 +771,7 @@ class SandboxPayPal(PayPalGateway):
     def get(self, invoice_id: str) -> Invoice:
         """Fetch one invoice by id and return it normalized."""
         response = self._request("GET", self._invoice_path(invoice_id))
-        return self._to_invoice(self._json_body(response))
+        return self._to_invoice(self._invoice_body(response))
 
     def list_invoices(self) -> list[Invoice]:
         """List every invoice (newest first), following pagination.
@@ -619,7 +780,9 @@ class SandboxPayPal(PayPalGateway):
         stopping on ``total_pages`` when present, else on a missing ``next``
         link or an empty page. List payloads are sparser than a full GET (no
         ``items``, often no metadata), so each entry is normalized defensively
-        without issuing per-invoice GETs.
+        without issuing per-invoice GETs; entries without an id are skipped. A
+        page that is not a JSON object raises rather than reading as an empty
+        book (the app would replace its whole invoice cache with it).
         """
         invoices: list[Invoice] = []
         for page in range(1, _MAX_LIST_PAGES + 1):
@@ -632,11 +795,18 @@ class SandboxPayPal(PayPalGateway):
                     "total_required": "true",
                 },
             )
-            data = self._json_body(response)
+            try:
+                data = response.json()
+            except ValueError:
+                data = None
+            if not isinstance(data, dict):
+                raise self._unusable_reply(response, "an invoice list")
             raw_items = data.get("items")
             page_items = raw_items if isinstance(raw_items, list) else []
             invoices.extend(
-                self._to_invoice(item) for item in page_items if isinstance(item, dict)
+                self._to_invoice(item)
+                for item in page_items
+                if isinstance(item, dict) and item.get("id")
             )
             if not page_items:
                 break
@@ -659,13 +829,14 @@ class SandboxPayPal(PayPalGateway):
     ) -> Invoice:
         """Record an externally received payment and return the refreshed invoice.
 
-        The invoice is fetched first so the payment carries its own currency;
-        an explicit amount is always sent (omitting it would make PayPal settle
-        the entire invoice). PayPal flips the status to ``MARKED_AS_PAID`` when
-        nothing remains due, else ``PARTIALLY_PAID``.
+        The invoice is fetched first so the payment carries its own currency
+        (and that currency's precision, see :func:`_paypal_amount`); an explicit
+        amount is always sent (omitting it would make PayPal settle the entire
+        invoice). PayPal flips the status to ``MARKED_AS_PAID`` when nothing
+        remains due, else ``PARTIALLY_PAID``.
         """
         try:
-            value = fmt_money(amount)
+            money(amount)
         except ValueError:
             raise PayPalError(
                 f"invalid payment amount: {amount!r}",
@@ -675,7 +846,10 @@ class SandboxPayPal(PayPalGateway):
         current = self.get(invoice_id)
         payload: dict[str, Any] = {
             "method": method,
-            "amount": {"currency_code": current.currency, "value": value},
+            "amount": {
+                "currency_code": current.currency,
+                "value": _paypal_amount(amount, current.currency),
+            },
         }
         if note:
             payload["note"] = note
@@ -687,3 +861,74 @@ class SandboxPayPal(PayPalGateway):
     def delete_draft(self, invoice_id: str) -> None:
         """Delete a DRAFT (or SCHEDULED) invoice; PayPal answers 204."""
         self._request("DELETE", self._invoice_path(invoice_id))
+
+    # ------------------------------------------------------------- webhooks --
+    def verify_webhook(self, headers: Mapping[str, str], body: bytes) -> WebhookVerification:
+        """Ask PayPal whether a webhook delivery is genuine (postback check).
+
+        Sends the delivery's PAYPAL-* headers, PAYPAL_WEBHOOK_ID and the event
+        to POST /v1/notifications/verify-webhook-signature. PayPal wants the
+        event back "exactly as it was received", so the raw body is spliced
+        into the request verbatim: parsing and re-serializing it could reorder
+        keys or reformat numbers and fail a genuine delivery.
+
+        PayPal refusing the request itself (400/404/422) is a "not verified";
+        PayPal being unreachable or failing (5xx, 401, 429) raises
+        ``PayPalError``, so the delivery is answered non-2xx and redelivered.
+        """
+        if not self._webhook_id:
+            return WebhookVerification(
+                False,
+                "paypal",
+                "PAYPAL_WEBHOOK_ID is not set, so PayPal events cannot be verified: "
+                "run `billhound webhooks register` and restart Billhound",
+            )
+        fields, problem = signature_fields(headers)
+        if problem:
+            return WebhookVerification(False, "paypal", problem)
+        try:
+            event_text = body.decode("utf-8")
+            if not isinstance(json.loads(event_text), dict):
+                raise ValueError("not an object")
+        except ValueError:  # UnicodeDecodeError included
+            return WebhookVerification(False, "paypal", "the body is not a JSON event")
+        head = json.dumps({**fields, "webhook_id": self._webhook_id})
+        payload = f'{head[:-1]}, "webhook_event": {event_text}}}'.encode("utf-8")
+        try:
+            response = self._request(
+                "POST",
+                _VERIFY_WEBHOOK_PATH,
+                content=payload,
+                headers={"Content-Type": "application/json"},
+            )
+        except PayPalError as exc:
+            if exc.status_code in (400, 404, 422):
+                return WebhookVerification(
+                    False, "paypal", f"PayPal would not verify it ({exc.name}): {exc.message}"
+                )
+            raise
+        status = str(self._json_body(response).get("verification_status") or "")
+        if status == "SUCCESS":
+            return WebhookVerification(True, "paypal")
+        return WebhookVerification(
+            False, "paypal", f"PayPal's verification_status is {status or 'missing'}"
+        )
+
+    def create_webhook(self, url: str, event_types: Sequence[str]) -> dict:
+        """Subscribe ``url`` to ``event_types`` on this app; returns PayPal's
+        webhook object (its ``id`` is PAYPAL_WEBHOOK_ID)."""
+        response = self._request(
+            "POST",
+            _WEBHOOKS_PATH,
+            json_body={"url": url, "event_types": [{"name": name} for name in event_types]},
+        )
+        hook = self._json_body(response)
+        if not hook.get("id"):
+            raise self._unusable_reply(response, "a webhook id")
+        return hook
+
+    def list_webhooks(self) -> list[dict]:
+        """This app's webhooks, as PayPal lists them."""
+        response = self._request("GET", _WEBHOOKS_PATH, params={"anchor_type": "APPLICATION"})
+        hooks = self._json_body(response).get("webhooks")
+        return [h for h in hooks if isinstance(h, dict)] if isinstance(hooks, list) else []

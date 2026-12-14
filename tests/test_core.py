@@ -182,7 +182,9 @@ def test_store_roundtrip_and_stats(store, utc):
     assert c.invoice_count == 2
     assert c.paid_count == 1
     assert c.late_ratio == 1.0  # the settled one was 5 days late
-    assert c.grade in ("B", "C")
+    # Exact: Laplace smoothing over one late payment (n+2) lands on B/70; an
+    # n+1 denominator would give C/65, no smoothing lower still.
+    assert (c.grade, c.score) == ("B", 70)
 
 
 def test_store_reminder_lifecycle(store):

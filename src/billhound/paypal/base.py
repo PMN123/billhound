@@ -9,6 +9,8 @@ Every implementation MUST:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
+from dataclasses import dataclass
 
 from ..core.models import Invoice, InvoiceDraftInput
 
@@ -39,10 +41,22 @@ class PayPalError(Exception):
         }
 
 
+@dataclass(frozen=True)
+class WebhookVerification:
+    """Whether one webhook delivery is genuine, and who vouched for it."""
+
+    verified: bool
+    method: str  # "paypal" (PayPal's postback API) | "simulator" (in-process marker)
+    reason: str = ""  # why not: goes into the 400 body and the log line
+
+
 class PayPalGateway(ABC):
     """Operations Billhound needs from PayPal Invoicing v2."""
 
     mode: str = "unknown"  # "sandbox" | "demo"
+    #: How this gateway checks webhook deliveries, as /api/status reports it:
+    #: "paypal", "unconfigured" (sandbox without PAYPAL_WEBHOOK_ID), "simulator".
+    webhook_verification: str = "unsupported"
 
     @abstractmethod
     def create_draft(self, draft: InvoiceDraftInput) -> Invoice: ...
@@ -71,3 +85,12 @@ class PayPalGateway(ABC):
 
     @abstractmethod
     def delete_draft(self, invoice_id: str) -> None: ...
+
+    def verify_webhook(self, headers: Mapping[str, str], body: bytes) -> WebhookVerification:
+        """Did this webhook delivery really come from PayPal (or this simulator)?
+
+        ``body`` is the request body exactly as received. Raises ``PayPalError``
+        only when the answer cannot be had right now (PayPal unreachable), so
+        the caller can ask PayPal to redeliver instead of refusing for good.
+        """
+        return WebhookVerification(False, self.mode, "this gateway cannot verify webhooks")

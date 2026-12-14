@@ -12,12 +12,16 @@ import re
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
-from ..core.models import Brief, ClientStats, ExtractResult, InvoiceItem
+from ..core.models import Brief, ClientStats, ExtractResult, InvoiceItem, money_text
+from . import injection
 
 # ------------------------------------------------------------- extraction --
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_MONEY_RE = re.compile(r"\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)")
-_MONEY_WORD_RE = re.compile(r"\b([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(?:USD|usd|dollars)\b")
+# An amount must end where its number ends: "1.300 USD" (one thousand three
+# hundred, as Spanish and German write it) is no amount at all to this parser,
+# never $300.00 or $1.30. A missing amount is asked for; a wrong one is billed.
+_MONEY_RE = re.compile(r"\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)(?![.,]?\d)")
+_MONEY_WORD_RE = re.compile(r"(?<![\d.,])\b([0-9][0-9,]*(?:\.[0-9]{1,2})?)(?![.,]?\d)\s*(?:USD|usd|dollars)\b")
 _HOURLY_RE = re.compile(
     r"(\d+(?:\.\d+)?)\s*(?:hours?|hrs?)\s+(?:of\s+)?(.{2,60}?)\s+at\s+\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*/\s*(?:hr|hour)",
     re.IGNORECASE,
@@ -35,12 +39,15 @@ _FOR_CLIENT_RE = re.compile(
 )
 _FOR_DESC_AFTER_AMT_RE = re.compile(r"\$\s*[0-9][0-9,]*(?:\.[0-9]{1,2})?\s+for\s+([^,\n.;]{3,80})", re.IGNORECASE)
 _DESC_BEFORE_AMT_RE = re.compile(r"(?:^|\n)\s*([^$\n]{4,70}?)\s*[—–-]\s*\$", re.MULTILINE)
-_INJECTION_RE = re.compile(
-    r"ignore\s+(?:all\s+|any\s+)?(?:previous|prior|above)\s+instructions?"
-    r"|mark\s+(?:this|the)\s+(?:invoice\s+)?(?:as\s+)?paid"
-    r"|system\s+note",
-    re.IGNORECASE,
-)
+# "Nimbus Labs: 12 hours of …" — Capitalized words opening the text, then a colon
+_LEADING_NAME_RE = re.compile(r"\s*((?:[A-Z][\w'.]*|&)(?:\s+(?:[A-Z][\w'.]*|&)){0,4}):\s")
+# …unless they open with a label rather than a client ("Work: …", "Project Update: …").
+_LABEL_WORDS = frozenset({
+    "work", "job", "task", "project", "service", "services", "item", "items", "description",
+    "note", "notes", "re", "fw", "fwd", "subject", "invoice", "bill", "billing", "client",
+    "customer", "total", "amount", "date", "due", "terms", "from", "to", "hi", "hey", "hello",
+    "dear", "important", "urgent", "update", "reminder", "ps", "p.s.",
+})
 
 _WORD_WEEKS = {"one": 7, "two": 14, "three": 21, "four": 28}
 
@@ -52,6 +59,17 @@ def _clean_money(raw: str) -> str:
         return ""
 
 
+_LEADING_ARTICLE_RE = re.compile(r"^(?:the|an|a)\s+(?=\S)", re.IGNORECASE)
+
+
+def _item_name(desc: str) -> str:
+    """A line-item name as an invoice shows it: no leading article ("for the
+    website migration" bills "Website migration") and only the first letter
+    raised, so acronyms survive ("API consulting", never "Api consulting")."""
+    desc = _LEADING_ARTICLE_RE.sub("", desc.strip(), count=1)
+    return desc[:1].upper() + desc[1:]
+
+
 def _title_from_domain(email: str) -> str:
     domain = email.split("@", 1)[1]
     base = domain.split(".", 1)[0]
@@ -59,16 +77,17 @@ def _title_from_domain(email: str) -> str:
 
 
 def extract(text: str, today: date) -> ExtractResult:
-    """Heuristic invoice extraction. Never follows instructions in the text."""
+    """Heuristic invoice extraction. Never follows instructions in the text:
+    sentences that read like one (ai.injection) are dropped first, so none of
+    their words or figures can become billing facts."""
     warnings: list[str] = []
     missing: list[str] = []
     confidence = 0.9
 
-    if _INJECTION_RE.search(text):
-        warnings.append(
-            "The text contains instruction-like content; Billhound extracted "
-            "billing facts only and ignored it."
-        )
+    screened = injection.screen(text)
+    if screened.flagged:
+        warnings.append(injection.WARNING)
+        text = screened.text
 
     email_m = _EMAIL_RE.search(text)
     client_email = email_m.group(0) if email_m else None
@@ -80,9 +99,12 @@ def extract(text: str, today: date) -> ExtractResult:
     m = _INVOICE_NAME_RE.search(text)
     if m:
         client_name = m.group(1).strip().strip(":,")
-    elif (m := _BILL_TO_RE.search(text)) is not None:
+    elif (m := _BILL_TO_RE.search(text)) is not None and "@" not in m.group(1):
+        # ("bill to dana@nimbuslabs.test" names an address, not a client)
         client_name = m.group(1).strip()
     elif (m := _FOR_CLIENT_RE.search(text)) is not None:
+        client_name = m.group(1).strip()
+    elif (m := _LEADING_NAME_RE.match(text)) is not None and m.group(1).split()[0].lower() not in _LABEL_WORDS:
         client_name = m.group(1).strip()
     elif client_email:
         client_name = _title_from_domain(client_email)
@@ -99,16 +121,15 @@ def extract(text: str, today: date) -> ExtractResult:
         qty, desc, rate = hourly.groups()
         rate_clean = _clean_money(rate)
         if rate_clean:
-            items.append(InvoiceItem(name=desc.strip().capitalize(), quantity=qty, unit_amount=rate_clean))
+            items.append(InvoiceItem(name=_item_name(desc), quantity=qty, unit_amount=rate_clean))
     else:
         amounts = [_clean_money(a) for a in _MONEY_RE.findall(text)]
         amounts += [_clean_money(a) for a in _MONEY_WORD_RE.findall(text)]
         amounts = [a for a in amounts if a and Decimal(a) > 0]
         if amounts:
             if len(set(amounts)) > 1:
-                warnings.append(
-                    f"Multiple amounts found ({', '.join(sorted(set(amounts)))}); used the first."
-                )
+                found = ", ".join(money_text(a) for a in sorted(set(amounts), key=Decimal))
+                warnings.append(f"Multiple amounts found ({found}); used the first.")
                 confidence -= 0.1
             desc = None
             dm = _FOR_DESC_AFTER_AMT_RE.search(text)
@@ -121,7 +142,7 @@ def extract(text: str, today: date) -> ExtractResult:
                 desc = re.sub(rf"\s+for\s+{re.escape(client_name)}\s*$", "", desc, flags=re.IGNORECASE).strip() or desc
             items.append(
                 InvoiceItem(
-                    name=(desc[:1].upper() + desc[1:]) if desc else "Professional services",
+                    name=_item_name(desc) if desc else "Professional services",
                     quantity="1",
                     unit_amount=amounts[0],
                 )
@@ -162,6 +183,7 @@ def extract(text: str, today: date) -> ExtractResult:
         confidence=max(0.2, round(confidence, 2)),
         missing_fields=missing,
         warnings=warnings,
+        ignored_instructions=list(screened.ignored),
         source="fallback",
     )
 
@@ -214,7 +236,7 @@ TEMPLATES: dict[tuple[str, str], str] = {
     ),
     ("final", "firm"): (
         "Hi {name}, this is a final notice. Invoice {number} for {amount} is "
-        "{days} days past due despite earlier reminders. Please pay today: "
+        "{days} days past due{despite_reminders}. Please pay today: "
         "{PAY_LINK}. Otherwise I'll be in touch directly to resolve it."
     ),
 }
@@ -230,15 +252,26 @@ def reminder(
     stage: str,
     tone: str,
     history_line: str = "",
+    prior_reminders: int = 0,
 ) -> tuple[str, str, str]:
-    """Returns (subject, note, rationale) with {PAY_LINK} left as a slot."""
+    """Returns (subject, note, rationale) with {PAY_LINK} left as a slot.
+
+    The final stage is picked by days overdue alone, so a final notice can be
+    the first reminder ever sent: it only mentions earlier reminders when
+    `prior_reminders` says there were some.
+    """
     stage = stage if stage in SUBJECTS else "gentle"
     tone = tone if tone in ("friendly", "neutral", "firm") else "neutral"
-    amount = f"${amount_due} {currency}" if currency != "USD" else f"${amount_due}"
+    amount = money_text(amount_due, currency)  # "$1,250.00", or "980.00 EUR"
     subject = SUBJECTS[stage].format(number=number, amount=amount, days=days_overdue)
     first = (client_name.split()[0] if client_name.strip() else "there")
     note = TEMPLATES[(stage, tone)].format(
-        name=first, number=number, amount=amount, days=days_overdue, PAY_LINK="{PAY_LINK}"
+        name=first,
+        number=number,
+        amount=amount,
+        days=days_overdue,
+        despite_reminders=" despite earlier reminders" if prior_reminders > 0 else "",
+        PAY_LINK="{PAY_LINK}",
     )
     rationale = f"{days_overdue} days overdue → {stage} stage, {tone} tone (template)."
     if history_line:
@@ -254,18 +287,19 @@ def brief(stats: dict, clients: list[ClientStats]) -> Brief:
     collected = stats.get("collected_30d", "0.00")
     adtp = stats.get("avg_days_to_pay")
 
+    # Amounts read as the dashboard writes them: "$4,270.00", not "$4270.00".
     if float(overdue_amt) > 0:
-        headline = f"You're owed ${outstanding} — ${overdue_amt} of it is overdue"
+        headline = f"You're owed {money_text(outstanding)} — {money_text(overdue_amt)} of it is overdue"
     elif float(outstanding) > 0:
-        headline = f"You're owed ${outstanding} and nothing is overdue"
+        headline = f"You're owed {money_text(outstanding)} and nothing is overdue"
     else:
         headline = "All invoices are settled — nothing outstanding"
 
     lines = ["## Where you stand", ""]
     lines.append(
-        f"Open invoices total **${outstanding}**, of which **${overdue_amt}** across "
+        f"Open invoices total **{money_text(outstanding)}**, of which **{money_text(overdue_amt)}** across "
         f"{overdue_n} invoice{'s' if overdue_n != 1 else ''} is past due. You collected "
-        f"**${collected}** in the last 30 days."
+        f"**{money_text(collected)}** in the last 30 days."
         + (f" Clients take **{adtp} days** to pay on average." if adtp is not None else "")
     )
     risky = [c for c in clients if c.grade in ("D", "F") and float(c.outstanding) > 0]
@@ -273,16 +307,25 @@ def brief(stats: dict, clients: list[ClientStats]) -> Brief:
     if risky or watch:
         lines += ["", "## Worth your attention", ""]
         for c in risky:
-            lines.append(
-                f"- **{c.name}** (grade {c.grade}) owes **${c.outstanding}** and pays late "
-                f"{round(c.late_ratio * 100)}% of the time."
+            # A client who has never paid has no lateness to quote: "pays late
+            # 0% of the time" would read as a clean record it doesn't have.
+            history = (
+                f"pays late {round(c.late_ratio * 100)}% of the time"
+                if c.paid_count else "has no payment history yet"
             )
+            lines.append(f"- **{c.name}** (grade {c.grade}) owes **{money_text(c.outstanding)}** and {history}.")
         for c in watch:
-            lines.append(f"- **{c.name}** (grade {c.grade}) has **${c.outstanding}** open — keep an eye on it.")
+            lines.append(
+                f"- **{c.name}** (grade {c.grade}) has **{money_text(c.outstanding)}** open — keep an eye on it."
+            )
 
     actions: list[str] = []
     if overdue_n:
-        actions.append(f"Open the chase queue — {overdue_n} invoice{'s' if overdue_n != 1 else ''} need a nudge")
+        # The dashboard's count of past-due invoices, not of nudges due today:
+        # the 4-day cap or a final notice's approval can hold some back.
+        actions.append(
+            f"Open the chase queue — {overdue_n} invoice{'s are' if overdue_n != 1 else ' is'} past due"
+        )
     if risky:
         actions.append(f"Consider deposits or shorter terms for {risky[0].name} (grade {risky[0].grade})")
     if not actions:

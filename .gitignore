@@ -20,3 +20,14 @@ data/
 .DS_Store
 .idea/
 .vscode/
+
+# Local credentials, reports and temporary databases
+.env.*
+!.env.example
+.mcp.json
+*.db-wal
+*.db-shm
+*.log
+*.jsonl
+.ruff_cache/
+.coverage

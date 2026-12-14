@@ -20,7 +20,9 @@
       <button class="nav-item" data-view="new"><span class="n-ico">✚</span> New invoice</button>
       <button class="nav-item" data-view="chase"><span class="n-ico">🦴</span> Chase <span class="nav-badge" id="chase-count" hidden></span></button>
       <button class="nav-item" data-view="clients"><span class="n-ico">☺</span> Clients</button>
+      <button class="nav-item" data-view="scoreboard"><span class="n-ico">▤</span> Scoreboard</button>
       <button class="nav-item" data-view="brief"><span class="n-ico">☰</span> Brief</button>
+      <button class="nav-item" data-view="activity"><span class="n-ico">◷</span> Activity</button>
       <button class="nav-item" data-view="settings"><span class="n-ico">⚙</span> Settings</button>
       <div class="sidebar-foot">
         Built on PayPal Invoicing<br />
@@ -32,23 +34,30 @@
       <div class="topbar">
         <h1 id="view-title">Dashboard</h1>
         <div class="spacer"></div>
+        <!-- Which brain drafts and which PayPal the invoices live in, from /api/status. -->
+        <span class="mode-badge ai" id="ai-badge" role="status" hidden><span class="dot"></span><span id="ai-text">…</span></span>
         <span class="mode-badge" id="mode-badge"><span class="dot"></span><span id="mode-text">…</span></span>
       </div>
 
       <div class="demo-ribbon" id="demo-ribbon" hidden>
-        <strong>Demo mode</strong>
-        <span>· simulated PayPal · today is <span class="today" id="demo-today"></span></span>
+        <strong>PayPal simulator mode</strong>
+        <span>· today is <span class="today" id="demo-today"></span></span>
         <span class="spacer" style="flex:1"></span>
         <button class="btn sm" id="demo-plus1">+1 day</button>
         <button class="btn sm" id="demo-plus7">+7 days</button>
-        <button class="btn sm ghost" id="demo-reset">Reset demo</button>
+        <button class="btn sm ghost" id="demo-reset">Reset simulator</button>
+      </div>
+
+      <div class="shared-ribbon" id="shared-ribbon" role="note" hidden>
+        <strong>Shared demo</strong>
+        <span>· other visitors may be using it right now · it resets itself after <b id="shared-idle">30</b> idle minutes · use <b>Reset simulator</b> if it looks lived-in</span>
       </div>
 
       <!-- ================================================== dashboard === -->
       <section class="view" id="view-dashboard">
         <div class="command">
           <input type="text" id="command-input"
-                 placeholder='Tell Billhound… e.g. "Invoice Acme Studios $800 for the webflow migration, net 14" or "chase overdue"' />
+                 placeholder='Tell Billhound… e.g. "Invoice Acme Studios $800 for the website migration, net 14, billing@acmestudios.test" or "chase overdue"' />
           <button class="btn primary" id="command-go">Go</button>
         </div>
         <div class="kpis" id="kpis"></div>
@@ -108,7 +117,7 @@
             <span class="track"></span>
             <span>Autopilot <small style="color:var(--muted);font-weight:500">(final notices always need you)</small></span>
           </label>
-          <button class="btn sm" id="autopilot-run" hidden>Send all now</button>
+          <button class="btn sm" id="autopilot-run" hidden title="Send today's gentle and firm reminders now. Final notices wait for you.">Run autopilot now</button>
           <div style="flex:1"></div>
           <span class="conf-note" id="chase-status"></span>
         </div>
@@ -120,6 +129,28 @@
         <div class="client-grid" id="client-grid"></div>
       </section>
 
+      <!-- ================================================= scoreboard === -->
+      <!-- Who still owes what: one AG Grid Community row per client (app.js loadScoreboard). -->
+      <section class="view" id="view-scoreboard">
+        <div class="grid-shell scoreboard-shell">
+          <div class="grid-tools">
+            <div class="sb-legend" role="note" aria-label="What the paid vs outstanding bar's colors mean">
+              <span><i class="sw paid"></i>Paid</span>
+              <span><i class="sw current"></i>Owed, not yet due</span>
+              <span><i class="sw overdue"></i>Overdue</span>
+            </div>
+            <input type="text" id="scoreboard-filter" placeholder="Filter clients…" aria-label="Filter clients" />
+            <button class="btn sm" id="scoreboard-reset" title="Forget the column order, widths and sort you set here (they are kept in this browser only)">Reset columns</button>
+            <button class="btn sm" id="scoreboard-export" title="Download the rows shown, as CSV, with exact amounts">Export CSV</button>
+            <span class="count" id="scoreboard-count"></span>
+          </div>
+          <div id="scoreboard-error"></div>
+          <div id="scoreboard-grid"></div>
+          <p class="axis-note" id="scoreboard-note"></p>
+          <p class="grid-foot" id="scoreboard-foot">AG Grid Community 36, vendored, no Enterprise features</p>
+        </div>
+      </section>
+
       <!-- ====================================================== brief === -->
       <section class="view" id="view-brief">
         <div class="card brief-card">
@@ -128,8 +159,31 @@
             <span class="src-tag" id="brief-src"></span>
             <button class="btn sm" id="brief-refresh">Regenerate</button>
           </div>
+          <div class="ai-meta brief-meta" id="brief-ai" aria-label="How this brief was written"></div>
           <div class="brief-md" id="brief-body"></div>
           <div class="brief-actions" id="brief-actions"></div>
+        </div>
+      </section>
+
+      <!-- =================================================== activity === -->
+      <section class="view" id="view-activity">
+        <div class="grid-shell activity-shell">
+          <div class="grid-tools">
+            <div class="seg" id="actor-chips" role="group" aria-label="Show one actor">
+              <button data-actor="all" class="on">All</button>
+              <button data-actor="user">User</button>
+              <button data-actor="autopilot">Autopilot</button>
+              <button data-actor="webhook">Webhook</button>
+              <button data-actor="simulator">Simulator</button>
+              <button data-actor="mcp">MCP agent</button>
+            </div>
+            <button class="btn sm" id="activity-group" aria-pressed="false" title="Keep each actor's actions together (AG Grid Community: postSortRows and cell spanning)">Group by actor</button>
+            <input type="text" id="activity-filter" placeholder="Filter activity…" />
+            <button class="btn sm" id="activity-export" title="Download the rows shown, as CSV (both clocks included)">Export CSV</button>
+            <span class="count" id="activity-count"></span>
+          </div>
+          <div id="activity-grid" style="height: 560px;"></div>
+          <p class="axis-note" id="activity-note"></p>
         </div>
       </section>
 
@@ -161,6 +215,7 @@
               <li>Apps &amp; Credentials → create a sandbox app → copy the client ID &amp; secret</li>
               <li>Put them in <b>.env</b> as <code>PAYPAL_CLIENT_ID</code> / <code>PAYPAL_CLIENT_SECRET</code> and restart</li>
             </ol>
+            <p class="sub" style="margin-top:12px">Optional, for live updates when a client pays: run <code>billhound webhooks register --url https://&lt;public host&gt;/webhooks/paypal</code>, put the <code>PAYPAL_WEBHOOK_ID</code> it prints in <b>.env</b>, and restart.</p>
           </div>
         </div>
       </section>
